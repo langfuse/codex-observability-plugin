@@ -143,6 +143,7 @@ export function parseSession(lines: RolloutLine[]): {
 
   let turn: MutableTurn | null = null;
   let step: ModelStep | null = null;
+  let closedByUsageRecord: ModelStep | null = null;
   let toolCallsById = new Map<string, ToolCall>();
   let lastTimestamp = Date.now();
 
@@ -174,7 +175,10 @@ export function parseSession(lines: RolloutLine[]): {
   }
 
   const ensureTurn = (ts: number): MutableTurn => (turn ??= newTurn(ts));
-  const ensureStep = (ts: number) => (step ??= newStep(ts));
+  const ensureStep = (ts: number) => {
+    closedByUsageRecord = null;
+    return (step ??= newStep(ts));
+  };
 
   const recordSubagentThread = (threadId: string, spawnCallId?: string) => {
     if (!turn!.subagentThreadIds.includes(threadId)) {
@@ -183,11 +187,23 @@ export function parseSession(lines: RolloutLine[]): {
     if (spawnCallId) turn!.subagentSpawnCallIds[threadId] = spawnCallId;
   };
 
-  const closeStep = (ts: number, usage?: TokenUsage) => {
-    if (!step) return;
+  const closeStep = (ts: number, usage?: TokenUsage, fromUsageRecord = false) => {
+    if (!step) {
+      if (!fromUsageRecord && closedByUsageRecord) {
+        closedByUsageRecord.endTime = Math.max(closedByUsageRecord.endTime, ts);
+        if (usage) {
+          closedByUsageRecord.usage = closedByUsageRecord.usage
+            ? { ...closedByUsageRecord.usage, ...usage }
+            : usage;
+        }
+        closedByUsageRecord = null;
+      }
+      return;
+    }
     step.endTime = Math.max(step.endTime, ts);
     if (usage) step.usage = usage;
     turn!.steps.push(step);
+    closedByUsageRecord = fromUsageRecord ? step : null;
     step = null;
   };
 
@@ -213,6 +229,7 @@ export function parseSession(lines: RolloutLine[]): {
       turns.push(turn);
     }
     turn = null;
+    closedByUsageRecord = null;
     toolCallsById = new Map();
   };
 
@@ -358,6 +375,16 @@ export function parseSession(lines: RolloutLine[]): {
       continue;
     }
 
+    if (line.type === "token_usage_record" && turn) {
+      const p = line.payload as {
+        usage?: TokenUsage | null;
+        turn_token_usage?: TokenUsage | null;
+      };
+      if (p.turn_token_usage) turn.totalUsage = p.turn_token_usage;
+      if (p.usage) closeStep(ts, p.usage, true);
+      continue;
+    }
+
     if (line.type === "event_msg") {
       const p = line.payload as EventMsgPayload;
       const et = p.type;
@@ -380,6 +407,21 @@ export function parseSession(lines: RolloutLine[]): {
       } else if (et === "item_completed" && p.item?.type === "SubAgentActivity") {
         if (p.item.kind === "started" && typeof p.item.agent_thread_id === "string") {
           recordSubagentThread(p.item.agent_thread_id, p.item.id);
+        }
+      } else if (et === "item_completed" && p.item?.type === "CommandExecution") {
+        const tc = typeof p.item.id === "string" ? toolCallsById.get(p.item.id) : undefined;
+        if (tc) {
+          const endMs =
+            typeof p.item.completed_at_ms === "number" && Number.isFinite(p.item.completed_at_ms)
+              ? p.item.completed_at_ms
+              : ts;
+          tc.endTime = Math.max(tc.endTime ?? endMs, endMs);
+          if (p.item.status === "failed" || p.item.status === "declined") {
+            tc.error ??= extractToolError(p.item as EventMsgPayload);
+          }
+          if (tc.output == null && p.item.aggregated_output !== undefined) {
+            tc.output = p.item.aggregated_output;
+          }
         }
       } else if (et === "agent_message" && typeof p.message === "string") {
         turn!.lastAgentMessage = p.message;
