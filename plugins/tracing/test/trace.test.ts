@@ -814,6 +814,13 @@ describe("convertRollout", () => {
       expected: "Synthetic MCP failure",
     },
     {
+      name: "MCP end event followed by flattened output",
+      wrapped: false,
+      storedResult: true,
+      result: { isError: true, content: [{ type: "text", text: "Synthetic MCP failure" }] },
+      expected: "Synthetic MCP failure",
+    },
+    {
       name: "missing error text",
       wrapped: false,
       result: { isError: true },
@@ -834,10 +841,14 @@ describe("convertRollout", () => {
     },
   ])(
     "exports $name with the expected tool status",
-    async ({ wrapped, result, previousError, expected }) => {
+    async ({ wrapped, result, storedResult, previousError, expected }) => {
       const file = path.join(stageFixtures(), "rollout-mcp-result.jsonl");
       const encodedResult = JSON.stringify(result);
-      const output = wrapped ? [{ type: "input_text", text: encodedResult }] : encodedResult;
+      const output = storedResult
+        ? expected
+        : wrapped
+          ? [{ type: "input_text", text: encodedResult }]
+          : encodedResult;
       const callId = "mcp-result";
       const records = [
         { type: "event_msg", payload: { type: "task_started", turn_id: "mcp-turn" } },
@@ -851,6 +862,9 @@ describe("convertRollout", () => {
             input: "{}",
           },
         },
+        ...(storedResult
+          ? [{ type: "event_msg", payload: { type: "mcp_tool_call_end", call_id: callId, result } }]
+          : []),
         ...(previousError
           ? [
               {

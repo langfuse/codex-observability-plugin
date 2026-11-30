@@ -456,8 +456,12 @@ export function parseSession(lines: RolloutLine[]): {
             if (p.status === "failed" || p.status === "declined") {
               tc.error = extractToolError(p) ?? tc.error;
             }
+            const result = (p as { result?: unknown }).result;
+            if (et === "mcp_tool_call_end") {
+              tc.error ??= extractMcpResultError(result);
+            }
             if (tc.output == null) {
-              tc.output = p.aggregated_output ?? p.stdout ?? (p as { result?: unknown }).result;
+              tc.output = p.aggregated_output ?? p.stdout ?? result;
             }
           }
         }
