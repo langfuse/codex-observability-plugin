@@ -76,6 +76,33 @@ export function parseArgs(raw: string): unknown {
   }
 }
 
+function extractMcpResultError(output: unknown): string | undefined {
+  const result = typeof output === "string" ? parseArgs(output) : output;
+  if (Array.isArray(result)) {
+    for (const block of result) {
+      if (block?.type !== "input_text" || typeof block.text !== "string") continue;
+      const error = extractMcpErrorEnvelope(parseArgs(block.text));
+      if (error !== undefined) return error;
+    }
+    return undefined;
+  }
+  return extractMcpErrorEnvelope(result);
+}
+
+function extractMcpErrorEnvelope(result: unknown): string | undefined {
+  if (!result || typeof result !== "object" || !("isError" in result) || result.isError !== true) {
+    return undefined;
+  }
+  if ("content" in result && Array.isArray(result.content)) {
+    for (const block of result.content) {
+      if (block?.type !== "text" || typeof block.text !== "string") continue;
+      const message = block.text.trim();
+      if (message) return message;
+    }
+  }
+  return "MCP tool failed";
+}
+
 function extractToolError(payload: EventMsgPayload): string | undefined {
   const explicit = payload.error ?? payload.codex_error_info;
   if (explicit != null) {
@@ -318,6 +345,7 @@ export function parseSession(lines: RolloutLine[]): {
         const tc = toolCallsById.get(out.call_id);
         if (tc) {
           if (tc.output == null) tc.output = out.output;
+          tc.error ??= extractMcpResultError(out.output);
           tc.endTime = Math.max(tc.endTime ?? ts, ts);
           if (tc.name === "spawn_agent") {
             const spawned = parseArgs(toText(out.output));
@@ -426,7 +454,7 @@ export function parseSession(lines: RolloutLine[]): {
           if (tc) {
             tc.endTime = Math.max(tc.endTime ?? ts, ts);
             if (p.status === "failed" || p.status === "declined") {
-              tc.error = extractToolError(p);
+              tc.error = extractToolError(p) ?? tc.error;
             }
             if (tc.output == null) {
               tc.output = p.aggregated_output ?? p.stdout ?? (p as { result?: unknown }).result;
