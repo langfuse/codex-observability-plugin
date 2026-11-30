@@ -8,15 +8,30 @@ import {
   LangfuseOtelSpanAttributes,
   propagateAttributes,
   startObservation,
+  type LangfuseAgent,
   type LangfuseGenerationAttributes,
   type LangfuseObservation,
 } from "@langfuse/tracing";
 import { TraceFlags, type SpanContext } from "@opentelemetry/api";
 
 import type { Config } from "./config.js";
-import { currentIdSeed, seedIds } from "./instrumentation.js";
+import {
+  currentIdSeed,
+  deterministicSpanId,
+  deterministicTraceId,
+  seedIds,
+  withSpanSeed,
+} from "./instrumentation.js";
 import { parseArgs, parseSession } from "./parse.js";
-import { loadUploadedTurnIds } from "./sidecar.js";
+import {
+  loadIncrementalState,
+  loadUploadedTurnIds,
+  markTurnUploaded,
+  saveIncrementalState,
+  withRolloutLock,
+  type RolloutExportState,
+  type TurnExportState,
+} from "./sidecar.js";
 import { skillsForToolCall, traceTags } from "./skills.js";
 import type {
   EventMsgPayload,
@@ -557,7 +572,7 @@ async function emitTurn(
       );
 
       for (const tc of step.toolCalls) {
-        const observation = emitToolCall(tc, root, step.endTime);
+        const observation = emitToolCall(tc, root.otelSpan.spanContext(), step.endTime);
         if (tc.name === "spawn_agent") spawnObservations.set(tc.callId, observation);
       }
 
@@ -605,26 +620,368 @@ async function emitTurn(
 
 function emitToolCall(
   tc: ToolCall,
-  parent: LangfuseObservation,
+  parentContext: SpanContext,
   fallbackEnd: number,
+  spanSeed?: string,
 ): LangfuseObservation {
-  const tool = startObservation(
-    toolObservationName(tc),
-    {
-      input: tc.args,
-      output: tc.output != null ? toText(tc.output) : undefined,
-      level: tc.error ? "ERROR" : undefined,
-      statusMessage: tc.error,
-      metadata: { "codex.call_id": tc.callId, "codex.tool_name": tc.name || "tool" },
-    },
-    {
-      asType: "tool",
-      startTime: new Date(tc.startTime),
-      parentSpanContext: parent.otelSpan.spanContext(),
-    },
+  const tool = withSpanSeed(spanSeed, () =>
+    startObservation(
+      toolObservationName(tc),
+      {
+        input: tc.args,
+        output: tc.output != null ? toText(tc.output) : undefined,
+        level: tc.error ? "ERROR" : undefined,
+        statusMessage: tc.error,
+        metadata: { "codex.call_id": tc.callId, "codex.tool_name": tc.name || "tool" },
+      },
+      {
+        asType: "tool",
+        startTime: new Date(tc.startTime),
+        parentSpanContext: parentContext,
+      },
+    ),
   );
   tool.end(new Date(tc.endTime ?? fallbackEnd));
   return tool;
+}
+
+async function convertSubagentRollouts(
+  turn: Turn,
+  ctx: {
+    config: Config;
+    turnSeed: string;
+    subagentIndex: SubagentIndex;
+    seenThreadIds: Set<string>;
+    unannouncedSubagents?: SubagentRollout[];
+    inheritableTurnIds?: ReadonlySet<string>;
+    resolvedParentContext: SpanContext;
+    toolSpanIds: Record<string, string>;
+    hookEvent?: string;
+    parentTerminal: boolean;
+    onFlush?: () => Promise<void>;
+  },
+): Promise<boolean> {
+  const announced: SubagentRollout[] = [];
+  let hasPending = false;
+  for (const threadId of turn.subagentThreadIds) {
+    const rollout = ctx.subagentIndex.byThread.get(threadId);
+    if (!rollout) {
+      debugLog(`subagent rollout not found for thread ${threadId}`);
+      hasPending = true;
+      continue;
+    }
+    announced.push(rollout);
+  }
+  const subagents = [...announced, ...(ctx.unannouncedSubagents ?? [])];
+  const spawnCallCount = turn.steps.reduce(
+    (n, s) => n + s.toolCalls.filter((tc) => tc.name === "spawn_agent").length,
+    0,
+  );
+  if (subagents.length < spawnCallCount) {
+    hasPending = true;
+  }
+  const waitForChildLock = ctx.parentTerminal || ctx.hookEvent === "SubagentStop";
+  for (const sub of subagents) {
+    if (ctx.seenThreadIds.has(sub.threadId)) continue;
+    ctx.seenThreadIds.add(sub.threadId);
+    const spawnCallId = turn.subagentSpawnCallIds[sub.threadId];
+    const spawnSpanId = spawnCallId
+      ? (ctx.toolSpanIds[spawnCallId] ?? deterministicSpanId(`${ctx.turnSeed}:tool:${spawnCallId}`))
+      : undefined;
+    const subParentContext: SpanContext = {
+      traceId: ctx.resolvedParentContext.traceId,
+      spanId: spawnSpanId ?? ctx.resolvedParentContext.spanId,
+      traceFlags: TraceFlags.SAMPLED,
+      isRemote: false,
+    };
+    const seedBeforeChild = currentIdSeed();
+    let childPending = false;
+    const runChildConvert = () =>
+      convertRollout(sub.file, {
+        config: ctx.config,
+        parentSpanContext: subParentContext,
+        subagentIndex: ctx.subagentIndex,
+        seenThreadIds: ctx.seenThreadIds,
+        ancestorTurnIds: ctx.inheritableTurnIds,
+        hookEvent: ctx.hookEvent,
+        isSubagentRollout: true,
+        parentTerminal: ctx.parentTerminal,
+        onFlush: ctx.onFlush,
+        onSubagentStatus: (pending) => {
+          childPending = pending;
+        },
+        onTurnExported: async (subTurnId) => {
+          await markTurnUploaded(sub.file, subTurnId);
+        },
+      });
+    try {
+      if (ctx.config.incremental_export) {
+        await withRolloutLock(
+          sub.file,
+          runChildConvert,
+          waitForChildLock ? { role: "terminal" } : { role: "midturn", timeoutMs: 0 },
+        );
+      } else {
+        await runChildConvert();
+      }
+    } catch (error) {
+      if (error instanceof Error && /rollout lock/i.test(error.message)) {
+        childPending = true;
+      } else {
+        seedIds(seedBeforeChild);
+        throw error;
+      }
+    }
+    if (childPending) hasPending = true;
+    seedIds(seedBeforeChild);
+  }
+  return hasPending;
+}
+
+async function emitTurnIncremental(
+  turn: Turn,
+  sessionMeta: SessionMeta,
+  ctx: {
+    config: Config;
+    rolloutFile: string;
+    parentSpanContext?: SpanContext;
+    attached?: boolean;
+    subagentIndex: SubagentIndex;
+    seenThreadIds: Set<string>;
+    unannouncedSubagents?: SubagentRollout[];
+    inheritableTurnIds?: ReadonlySet<string>;
+    historyPrefix?: ChatMlMessage[];
+    hookEvent?: string;
+    promptText?: string;
+    terminal: boolean;
+    parentTerminal?: boolean;
+    interruptedByHook?: boolean;
+    turnState: TurnExportState;
+    incrementalState: RolloutExportState;
+    onFlush?: () => Promise<void>;
+  },
+): Promise<boolean> {
+  const isSubagent = sessionMeta.isSubagentThread === true;
+  const turnSeed = `${sessionMeta.sessionId}:${turn.turnId ?? "no-turn-id"}`;
+  const outerSeed = currentIdSeed();
+  seedIds(turnSeed);
+
+  const isInterrupted = turn.aborted || ctx.interruptedByHook === true;
+  const flushAll = ctx.terminal || isInterrupted;
+  const shouldEmitRoot = !ctx.turnState.rootEmitted && flushAll;
+  const effectiveUserInput = turn.userInput ?? ctx.promptText;
+
+  const traceId =
+    ctx.parentSpanContext?.traceId ?? ctx.turnState.traceId ?? deterministicTraceId(turnSeed);
+  const rootSpanId = ctx.turnState.rootSpanId ?? deterministicSpanId(`${turnSeed}:root`);
+  ctx.turnState.traceId = traceId;
+  ctx.turnState.rootSpanId = rootSpanId;
+
+  const resolvedParentContext: SpanContext = {
+    traceId,
+    spanId: rootSpanId,
+    traceFlags: TraceFlags.SAMPLED,
+    isRemote: false,
+  };
+
+  let root: LangfuseAgent | undefined;
+  if (shouldEmitRoot) {
+    ctx.turnState.rootEmitted = true;
+    root = withSpanSeed(`${turnSeed}:root`, () =>
+      startObservation(
+        isSubagent ? "Codex Subagent Turn" : "Codex Turn",
+        {
+          input: toMultimodalContent(effectiveUserInput, turn.userImages),
+          output: turn.finalOutput,
+          level: isInterrupted ? "WARNING" : undefined,
+          statusMessage: turn.aborted
+            ? "Turn interrupted by user"
+            : isInterrupted
+              ? "Turn interrupted"
+              : undefined,
+          metadata: {
+            "codex.turn_id": turn.turnId,
+            "codex.thread_id": sessionMeta.sessionId,
+            "codex.model": turn.model,
+            "codex.reasoning_effort": turn.reasoningEffort,
+            "codex.model_provider": sessionMeta.modelProvider,
+            "codex.cli_version": sessionMeta.cliVersion,
+            "codex.aborted": isInterrupted,
+            "codex.tool_call_count": turn.steps.reduce((n, s) => n + s.toolCalls.length, 0),
+            ...(ctx.attached && ctx.parentSpanContext
+              ? {
+                  "codex.parent_trace_id": ctx.parentSpanContext.traceId,
+                  "codex.parent_span_id": ctx.parentSpanContext.spanId,
+                }
+              : {}),
+            ...(turn.systemPrompt ? systemPromptMetadata(turn.systemPrompt) : {}),
+            ...(turn.userImages.length ? { "codex.image_count": turn.userImages.length } : {}),
+            ...(turn.toolDefinitions.length
+              ? { "codex.tool_definition_count": turn.toolDefinitions.length }
+              : {}),
+          },
+        },
+        {
+          asType: "agent",
+          startTime: new Date(turn.startTime),
+          parentSpanContext: ctx.parentSpanContext,
+        },
+      ),
+    );
+    if (ctx.attached) {
+      root.otelSpan.setAttribute(LangfuseOtelSpanAttributes.IS_APP_ROOT, false);
+    }
+    const rootCtx = root.otelSpan.spanContext();
+    ctx.turnState.traceId = rootCtx.traceId;
+    ctx.turnState.rootSpanId = rootCtx.spanId;
+    resolvedParentContext.traceId = rootCtx.traceId;
+    resolvedParentContext.spanId = rootCtx.spanId;
+  }
+
+  const toolSpanIds = (ctx.turnState.toolCallSpanIds ??= {});
+  let changed = shouldEmitRoot;
+  let failure: unknown;
+  try {
+    if (
+      !shouldEmitRoot &&
+      !ctx.turnState.promptEmitted &&
+      (effectiveUserInput !== undefined || turn.userImages.length > 0)
+    ) {
+      const promptSpan = withSpanSeed(`${turnSeed}:prompt`, () =>
+        startObservation(
+          "User Prompt",
+          {
+            input: toMultimodalContent(effectiveUserInput, turn.userImages),
+            metadata: {
+              "codex.turn_id": turn.turnId,
+              "codex.thread_id": sessionMeta.sessionId,
+            },
+          },
+          {
+            asType: "event",
+            startTime: new Date(turn.startTime),
+            parentSpanContext: resolvedParentContext,
+          },
+        ),
+      );
+      promptSpan.end(new Date(turn.startTime));
+      ctx.turnState.promptEmitted = true;
+      changed = true;
+    }
+
+    const systemMessage = systemPromptText(turn.systemPrompt);
+    const historyPrefix = ctx.historyPrefix ?? [];
+    const emittedSteps = new Set(ctx.turnState.emittedStepIndices);
+    const emittedTools = new Set(ctx.turnState.emittedToolCallIds);
+    const user = userMessage(turn);
+    const turnMessages: ChatMlMessage[] = user ? [user] : [];
+
+    for (let i = 0; i < turn.steps.length; i++) {
+      const step = turn.steps[i];
+      const stepFinished = i < turn.steps.length - 1 || step.usage !== undefined;
+      if (!emittedSteps.has(i) && (flushAll || stepFinished)) {
+        const conversation = boundedConversation(
+          historyPrefix,
+          turnMessages,
+          ctx.config.max_history_chars,
+        );
+        const generation = withSpanSeed(`${turnSeed}:step:${i}`, () =>
+          startObservation(
+            isSubagent ? "LLM Subagent" : "LLM",
+            {
+              input: attachToolDefinitions(
+                generationInput(systemMessage, conversation),
+                turn.toolDefinitions,
+              ),
+              output: buildGenerationOutput(step),
+              model: turn.model,
+              ...(turn.reasoningEffort
+                ? { modelParameters: { reasoning_effort: turn.reasoningEffort } }
+                : {}),
+              usageDetails: toUsageDetails(step.usage),
+              metadata: {
+                "codex.step_index": i,
+                "codex.reasoning_effort": turn.reasoningEffort,
+              },
+            },
+            {
+              asType: "generation",
+              startTime: new Date(step.startTime),
+              parentSpanContext: resolvedParentContext,
+            },
+          ),
+        );
+        generation.end(new Date(generationEnd(step)));
+        ctx.turnState.emittedStepIndices.push(i);
+        emittedSteps.add(i);
+        changed = true;
+      }
+
+      for (const tc of step.toolCalls) {
+        const toolFinished =
+          tc.endTime !== undefined || tc.output !== undefined || tc.error !== undefined;
+        if (emittedTools.has(tc.callId) || (!flushAll && !toolFinished)) continue;
+        const observation = emitToolCall(
+          tc,
+          resolvedParentContext,
+          step.endTime,
+          `${turnSeed}:tool:${tc.callId}`,
+        );
+        toolSpanIds[tc.callId] = observation.otelSpan.spanContext().spanId;
+        emittedTools.add(tc.callId);
+        ctx.turnState.emittedToolCallIds.push(tc.callId);
+        changed = true;
+      }
+
+      turnMessages.push(assistantMessage(step), ...toolMessages(step));
+    }
+  } catch (error) {
+    failure = error;
+    debugLog(`failed to convert turn ${turn.turnId ?? "(no turn id)"}:`, error);
+    root?.update({
+      level: "ERROR",
+      statusMessage: `Trace conversion failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    });
+  }
+
+  root?.end(new Date(turn.endTime));
+
+  const hasSubagents =
+    turn.subagentThreadIds.length > 0 ||
+    (ctx.unannouncedSubagents?.length ?? 0) > 0 ||
+    turn.steps.some((s) => s.toolCalls.some((tc) => tc.name === "spawn_agent"));
+  if (hasSubagents && ctx.turnState.pendingSubagents === undefined) {
+    ctx.turnState.pendingSubagents = true;
+  }
+
+  const shouldCheckSubagents =
+    flushAll || ctx.parentTerminal === true || ctx.hookEvent === "SubagentStop";
+  try {
+    if (shouldCheckSubagents && (hasSubagents || ctx.turnState.pendingSubagents === true)) {
+      ctx.turnState.pendingSubagents = await convertSubagentRollouts(turn, {
+        config: ctx.config,
+        turnSeed,
+        subagentIndex: ctx.subagentIndex,
+        seenThreadIds: ctx.seenThreadIds,
+        unannouncedSubagents: ctx.unannouncedSubagents,
+        inheritableTurnIds: ctx.inheritableTurnIds,
+        resolvedParentContext,
+        toolSpanIds,
+        hookEvent: ctx.hookEvent,
+        parentTerminal: flushAll || ctx.parentTerminal === true,
+        onFlush: ctx.onFlush,
+      });
+    }
+  } finally {
+    seedIds(outerSeed);
+  }
+
+  if (failure !== undefined && ctx.config.fail_on_error) {
+    throw failure;
+  }
+  return Boolean(changed);
 }
 
 function isFinal(
@@ -681,6 +1038,13 @@ export async function convertRollout(
     seenThreadIds?: Set<string>;
     ancestorTurnIds?: ReadonlySet<string>;
     stoppedTurnId?: string;
+    hookEvent?: string;
+    promptText?: string;
+    isSubagentRollout?: boolean;
+    parentTerminal?: boolean;
+    onSubagentStatus?: (hasPending: boolean) => void;
+    /** Awaited before persisting incremental state so failed exports remain retryable. */
+    onFlush?: () => Promise<void>;
     /** Awaited after each exported turn, before the next one is converted. */
     onTurnExported?: (turnId: string) => Promise<void>;
   },
@@ -767,6 +1131,8 @@ export async function convertRollout(
   }
 
   const uploaded = await loadUploadedTurnIds(rolloutFile);
+  const incremental = options.config.incremental_export === true;
+  const incrementalState = incremental ? await loadIncrementalState(rolloutFile) : {};
   const exportedTurnIds: string[] = [];
   const attached = options.parentSpanContext != null;
 
@@ -775,35 +1141,31 @@ export async function convertRollout(
 
     if (skipInherited(turn, turnIndex)) continue;
 
-    if (!isFinal(turn, options.stoppedTurnId, turnIndex < turns.length - 1)) {
-      debugLog(`skipping turn ${turn.turnId ?? "(no turn id)"}: not final`);
-      continue;
-    }
-    if (uploaded.has(turn.turnId)) {
+    if (turn.turnId == null) {
+      debugLog("skipping turn (no turn id)");
       continue;
     }
 
-    const parentSpanContext =
-      options.parentSpanContext ??
-      (await seededTraceParent(options.config, sessionMeta, turnIndex + 1));
+    const turnTerminal = isFinal(turn, options.stoppedTurnId, turnIndex < turns.length - 1);
+    const isTargetTurn =
+      options.stoppedTurnId != null
+        ? turn.turnId === options.stoppedTurnId
+        : turnIndex === turns.length - 1;
+    const activeTurnForHook =
+      incremental &&
+      (options.hookEvent !== "Stop" || options.isSubagentRollout === true) &&
+      isTargetTurn;
 
-    const emit = () =>
-      emitTurn(turn, sessionMeta, {
-        config: options.config,
-        rolloutFile,
-        parentSpanContext,
-        attached,
-        subagentIndex,
-        seenThreadIds,
-        unannouncedSubagents: subagentsFor(turnIndex),
-        inheritableTurnIds,
-        historyPrefix: historyPrefixes[turnIndex],
-      });
+    if (!turnTerminal && !activeTurnForHook) {
+      debugLog(`skipping turn ${turn.turnId}: not final`);
+      continue;
+    }
 
-    if (attached) {
-      await emit();
-    } else {
+    const turnSubagents = subagentsFor(turnIndex);
+    const runWithTurnAttributes = async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (attached) return fn();
       const tags = traceTags(options.config, turn);
+      let result!: T;
       await propagateAttributes(
         {
           sessionId: sessionMeta.sessionId,
@@ -812,13 +1174,123 @@ export async function convertRollout(
           ...(tags.length > 0 ? { tags } : {}),
           ...(options.config.metadata ? { metadata: options.config.metadata } : {}),
         },
-        emit,
+        async () => {
+          result = await fn();
+        },
       );
-    }
+      return result;
+    };
 
-    uploaded.add(turn.turnId);
-    exportedTurnIds.push(turn.turnId);
-    await options.onTurnExported?.(turn.turnId);
+    if (!uploaded.has(turn.turnId)) {
+      const parentSpanContext =
+        options.parentSpanContext ??
+        (await seededTraceParent(options.config, sessionMeta, turnIndex + 1));
+
+      const turnState: TurnExportState =
+        incrementalState[turn.turnId] ??
+        (incrementalState[turn.turnId] = {
+          rootEmitted: false,
+          emittedStepIndices: [],
+          emittedToolCallIds: [],
+        });
+
+      const interruptedByHook =
+        options.hookEvent === "Interrupt" &&
+        !options.isSubagentRollout &&
+        isTargetTurn &&
+        !turn.completed;
+
+      const emit = (): Promise<boolean | void> =>
+        incremental
+          ? emitTurnIncremental(turn, sessionMeta, {
+              config: options.config,
+              rolloutFile,
+              parentSpanContext,
+              attached,
+              subagentIndex,
+              seenThreadIds,
+              unannouncedSubagents: turnSubagents,
+              inheritableTurnIds,
+              historyPrefix: historyPrefixes[turnIndex],
+              hookEvent: options.hookEvent,
+              promptText: options.promptText,
+              terminal: turnTerminal,
+              parentTerminal: options.parentTerminal,
+              interruptedByHook,
+              turnState,
+              incrementalState,
+              onFlush: options.onFlush,
+            })
+          : emitTurn(turn, sessionMeta, {
+              config: options.config,
+              rolloutFile,
+              parentSpanContext,
+              attached,
+              subagentIndex,
+              seenThreadIds,
+              unannouncedSubagents: turnSubagents,
+              inheritableTurnIds,
+              historyPrefix: historyPrefixes[turnIndex],
+            });
+
+      const res = await runWithTurnAttributes(emit);
+      const emittedSomething = typeof res === "boolean" ? res : true;
+      const needsStatePersist =
+        incremental && (emittedSomething || turnState.pendingSubagents !== undefined);
+      if (needsStatePersist) {
+        await options.onFlush?.();
+        await saveIncrementalState(rolloutFile, incrementalState);
+      }
+      if (turnTerminal) {
+        await options.onTurnExported?.(turn.turnId);
+        exportedTurnIds.push(turn.turnId);
+        uploaded.add(turn.turnId);
+      }
+    } else if (incremental && incrementalState[turn.turnId]?.pendingSubagents === true) {
+      const existingTurnState = incrementalState[turn.turnId]!;
+      const turnSeed = `${sessionMeta.sessionId}:${turn.turnId}`;
+      const parentSpanContext =
+        options.parentSpanContext ??
+        (await seededTraceParent(options.config, sessionMeta, turnIndex + 1));
+      const resolvedParentContext: SpanContext = {
+        traceId:
+          parentSpanContext?.traceId ?? existingTurnState.traceId ?? deterministicTraceId(turnSeed),
+        spanId: existingTurnState.rootSpanId ?? deterministicSpanId(`${turnSeed}:root`),
+        traceFlags: TraceFlags.SAMPLED,
+        isRemote: false,
+      };
+      const stillPending = await runWithTurnAttributes(() =>
+        convertSubagentRollouts(turn, {
+          config: options.config,
+          turnSeed,
+          subagentIndex,
+          seenThreadIds,
+          unannouncedSubagents: turnSubagents,
+          inheritableTurnIds,
+          resolvedParentContext,
+          toolSpanIds: existingTurnState.toolCallSpanIds ?? {},
+          hookEvent: options.hookEvent,
+          parentTerminal: options.hookEvent === "Stop" || options.parentTerminal === true,
+          onFlush: options.onFlush,
+        }),
+      );
+      if (!stillPending) {
+        existingTurnState.pendingSubagents = false;
+        await saveIncrementalState(rolloutFile, incrementalState);
+      }
+    }
+  }
+
+  if (options.onSubagentStatus) {
+    const ownTurns = turns.filter(
+      (t): t is Turn & { turnId: string } => t.turnId != null && !ancestorTurnIds?.has(t.turnId),
+    );
+    options.onSubagentStatus(
+      ownTurns.length === 0 ||
+        ownTurns.some(
+          (t) => !uploaded.has(t.turnId) || incrementalState[t.turnId]?.pendingSubagents === true,
+        ),
+    );
   }
 
   return exportedTurnIds;
