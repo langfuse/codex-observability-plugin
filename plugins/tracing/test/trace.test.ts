@@ -800,6 +800,135 @@ describe("convertRollout", () => {
     expect(attr(shell, "langfuse.observation.output")).toContain("clean");
   });
 
+  it.each([
+    {
+      name: "direct MCP failure",
+      wrapped: false,
+      result: { isError: true, content: [{ type: "text", text: "Synthetic MCP failure" }] },
+      expected: "Synthetic MCP failure",
+    },
+    {
+      name: "wrapped MCP failure",
+      wrapped: true,
+      result: { isError: true, content: [{ type: "text", text: "Synthetic MCP failure" }] },
+      expected: "Synthetic MCP failure",
+    },
+    {
+      name: "MCP end event followed by flattened output",
+      wrapped: false,
+      storedResult: true,
+      result: { isError: true, content: [{ type: "text", text: "Synthetic MCP failure" }] },
+      expected: "Synthetic MCP failure",
+    },
+    {
+      name: "MCP end event with an Ok-wrapped tool failure",
+      wrapped: false,
+      storedResult: true,
+      result: {
+        Ok: { isError: true, content: [{ type: "text", text: "Synthetic MCP failure" }] },
+      },
+      expected: "Synthetic MCP failure",
+    },
+    {
+      name: "MCP end event with an Err-wrapped call failure",
+      wrapped: false,
+      storedResult: true,
+      result: { Err: "Synthetic MCP call failure" },
+      expected: "Synthetic MCP call failure",
+    },
+    {
+      name: "MCP end event with an Ok-wrapped successful result",
+      wrapped: false,
+      storedResult: true,
+      result: { Ok: { isError: false, content: [{ type: "text", text: '{"isError":true}' }] } },
+      expected: "",
+    },
+    {
+      name: "missing error text",
+      wrapped: false,
+      result: { isError: true },
+      expected: "MCP tool failed",
+    },
+    {
+      name: "existing tool error",
+      wrapped: false,
+      result: { isError: true },
+      previousError: "Existing failure",
+      expected: "Existing failure",
+    },
+    {
+      name: "quoted flag",
+      wrapped: true,
+      result: { isError: false, content: [{ type: "text", text: '{"isError":true}' }] },
+      expected: "",
+    },
+  ])(
+    "exports $name with the expected tool status",
+    async ({ wrapped, result, storedResult, previousError, expected }) => {
+      const file = path.join(stageFixtures(), "rollout-mcp-result.jsonl");
+      const encodedResult = JSON.stringify(result);
+      const output = storedResult
+        ? "Flattened tool response"
+        : wrapped
+          ? [{ type: "input_text", text: encodedResult }]
+          : encodedResult;
+      const callId = "mcp-result";
+      const records = [
+        { type: "event_msg", payload: { type: "task_started", turn_id: "mcp-turn" } },
+        {
+          type: "response_item",
+          payload: {
+            type: wrapped ? "custom_tool_call" : "function_call",
+            call_id: callId,
+            name: wrapped ? "exec" : "mcp__demo__test",
+            arguments: "{}",
+            input: "{}",
+          },
+        },
+        ...(storedResult
+          ? [{ type: "event_msg", payload: { type: "mcp_tool_call_end", call_id: callId, result } }]
+          : []),
+        ...(previousError
+          ? [
+              {
+                type: "event_msg",
+                payload: {
+                  type: "mcp_tool_call_end",
+                  call_id: callId,
+                  status: "failed",
+                  error: previousError,
+                },
+              },
+            ]
+          : []),
+        {
+          type: "response_item",
+          payload: {
+            type: wrapped ? "custom_tool_call_output" : "function_call_output",
+            call_id: callId,
+            output,
+          },
+        },
+        { type: "event_msg", payload: { type: "task_complete" } },
+      ];
+      fs.writeFileSync(
+        file,
+        records
+          .map((record) => JSON.stringify({ timestamp: "2026-06-03T10:00:00.000Z", ...record }))
+          .join("\n"),
+      );
+
+      await convertRollout(file, { config: baseConfig });
+
+      const tool = exporter.getFinishedSpans().find((span) => obsType(span) === "tool")!;
+      expect(attr(tool, "langfuse.observation.level")).toBe(expected ? "ERROR" : "");
+      expect(attr(tool, "langfuse.observation.status_message")).toBe(expected);
+      expect(JSON.parse(attr(tool, "langfuse.observation.output"))).toEqual(
+        wrapped ? output : result,
+      );
+    },
+  );
+
   it("does not re-export a settings event between turns on every invocation", async () => {
     const dir = stageFixtures();
     const file = path.join(dir, "rollout-thread-settings-main.jsonl");
