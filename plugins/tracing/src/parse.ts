@@ -103,6 +103,17 @@ function extractMcpErrorEnvelope(result: unknown): string | undefined {
   return "MCP tool failed";
 }
 
+function extractMcpEndResultError(result: unknown): string | undefined {
+  // Codex serializes the end event's Rust Result as an Ok or Err object.
+  if (result && typeof result === "object") {
+    if ("Ok" in result) return extractMcpErrorEnvelope(result.Ok);
+    if ("Err" in result && typeof result.Err === "string") {
+      return result.Err.trim() || "MCP tool failed";
+    }
+  }
+  return extractMcpResultError(result);
+}
+
 function extractToolError(payload: EventMsgPayload): string | undefined {
   const explicit = payload.error ?? payload.codex_error_info;
   if (explicit != null) {
@@ -458,7 +469,7 @@ export function parseSession(lines: RolloutLine[]): {
             }
             const result = (p as { result?: unknown }).result;
             if (et === "mcp_tool_call_end") {
-              tc.error ??= extractMcpResultError(result);
+              tc.error ??= extractMcpEndResultError(result);
             }
             if (tc.output == null) {
               tc.output = p.aggregated_output ?? p.stdout ?? result;

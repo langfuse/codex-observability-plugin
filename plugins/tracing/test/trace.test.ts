@@ -821,6 +821,29 @@ describe("convertRollout", () => {
       expected: "Synthetic MCP failure",
     },
     {
+      name: "MCP end event with an Ok-wrapped tool failure",
+      wrapped: false,
+      storedResult: true,
+      result: {
+        Ok: { isError: true, content: [{ type: "text", text: "Synthetic MCP failure" }] },
+      },
+      expected: "Synthetic MCP failure",
+    },
+    {
+      name: "MCP end event with an Err-wrapped call failure",
+      wrapped: false,
+      storedResult: true,
+      result: { Err: "Synthetic MCP call failure" },
+      expected: "Synthetic MCP call failure",
+    },
+    {
+      name: "MCP end event with an Ok-wrapped successful result",
+      wrapped: false,
+      storedResult: true,
+      result: { Ok: { isError: false, content: [{ type: "text", text: '{"isError":true}' }] } },
+      expected: "",
+    },
+    {
       name: "missing error text",
       wrapped: false,
       result: { isError: true },
@@ -845,7 +868,7 @@ describe("convertRollout", () => {
       const file = path.join(stageFixtures(), "rollout-mcp-result.jsonl");
       const encodedResult = JSON.stringify(result);
       const output = storedResult
-        ? expected
+        ? "Flattened tool response"
         : wrapped
           ? [{ type: "input_text", text: encodedResult }]
           : encodedResult;
