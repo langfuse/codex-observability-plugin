@@ -131,6 +131,96 @@ describe("skillsForToolCall", () => {
       ),
     ).toEqual(["security-review"]);
   });
+
+  it("handles quoted operators, git global options, clustered/pwsh flags, per-wrapper options, and unquoted code-mode calls", () => {
+    // Quoted operators inside arguments or -c scripts must not split into fake segments.
+    expect(skillsForToolCall(exec('rg "foo|bar" .agents/skills/security-review/SKILL.md'))).toEqual(
+      ["security-review"],
+    );
+    expect(skillsForToolCall(exec('echo "ok; cat .agents/skills/not-loaded/SKILL.md"'))).toEqual(
+      [],
+    );
+    expect(
+      skillsForToolCall(
+        exec('bash -c "cat .agents/skills/alpha/SKILL.md && git add .agents/skills/beta/SKILL.md"'),
+      ),
+    ).toEqual(["alpha"]);
+
+    // Git global flags with separate arguments must not hide read or non-read subcommands.
+    expect(
+      skillsForToolCall(exec("git -C /repo show HEAD:.agents/skills/security-review/SKILL.md")),
+    ).toEqual(["security-review"]);
+    expect(
+      skillsForToolCall(
+        exec("git -c color.ui=false --no-pager diff -- .agents/skills/security-review/SKILL.md"),
+      ),
+    ).toEqual(["security-review"]);
+    expect(skillsForToolCall(exec("git -C /repo add .agents/skills/not-loaded/SKILL.md"))).toEqual(
+      [],
+    );
+
+    // Clustered POSIX shell flags (-lc) and PowerShell -Command must inspect the inline script.
+    expect(
+      skillsForToolCall(exec('bash -lc "git add .agents/skills/not-loaded/SKILL.md"')),
+    ).toEqual([]);
+    expect(
+      skillsForToolCall(exec('bash -lc "cat .agents/skills/security-review/SKILL.md"')),
+    ).toEqual(["security-review"]);
+    expect(
+      skillsForToolCall(
+        exec('pwsh -NoProfile -Command "git add .agents/skills/not-loaded/SKILL.md"'),
+      ),
+    ).toEqual([]);
+    expect(
+      skillsForToolCall(
+        exec(
+          'powershell -ExecutionPolicy Bypass -Command "cat .agents/skills/security-review/SKILL.md"',
+        ),
+      ),
+    ).toEqual(["security-review"]);
+    expect(
+      skillsForToolCall(
+        toolCall("local_shell", {
+          command: [
+            "bash",
+            "-lc",
+            "cat .agents/skills/alpha/SKILL.md && git add .agents/skills/beta/SKILL.md",
+          ],
+        }),
+      ),
+    ).toEqual(["alpha"]);
+
+    // Per-wrapper value flags: -n on sudo takes no value, -p on time takes no value, -C on env takes a value.
+    expect(skillsForToolCall(exec("sudo -n cat .agents/skills/security-review/SKILL.md"))).toEqual([
+      "security-review",
+    ]);
+    expect(skillsForToolCall(exec("time -p cat .agents/skills/security-review/SKILL.md"))).toEqual([
+      "security-review",
+    ]);
+    expect(
+      skillsForToolCall(exec("env -C /tmp cat .agents/skills/security-review/SKILL.md")),
+    ).toEqual(["security-review"]);
+    expect(
+      skillsForToolCall(exec("stdbuf -o L cat .agents/skills/security-review/SKILL.md")),
+    ).toEqual(["security-review"]);
+
+    // Quoted or non-cmd keys must not hijack classification of the real command.
+    expect(
+      skillsForToolCall(
+        exec(
+          `cat .agents/skills/real/SKILL.md && echo '{"cmd":"cat .agents/skills/fake/SKILL.md"}'`,
+        ),
+      ),
+    ).toEqual(["real"]);
+    expect(
+      skillsForToolCall(
+        toolCall(
+          "exec",
+          'await tools.exec_command({subcommand:"cat .agents/skills/fake/SKILL.md"});',
+        ),
+      ),
+    ).toEqual([]);
+  });
 });
 
 describe("skillsForPrompt", () => {
