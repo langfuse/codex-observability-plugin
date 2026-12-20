@@ -241,7 +241,7 @@ export function parseSession(lines: RolloutLine[]): {
       toolCallsById.set(tc.callId, tc);
     } else {
       tc.mcp = { server: item.server, tool: item.tool };
-      if (item.arguments !== undefined) tc.args = item.arguments;
+      if (item.arguments != null || tc.args === undefined) tc.args = item.arguments;
     }
 
     if (!completed) {
@@ -256,7 +256,7 @@ export function parseSession(lines: RolloutLine[]): {
     if (startedAt !== undefined) tc.startTime = startedAt;
     else if (durationMs !== undefined) tc.startTime = ts - durationMs;
     tc.endTime = Math.max(tc.endTime ?? ts, ts);
-    if (item.result !== undefined) tc.output = item.result;
+    if (item.result != null || tc.output === undefined) tc.output = item.result;
     mcpCallStartTimes.delete(item.id);
 
     const error =
@@ -364,15 +364,23 @@ export function parseSession(lines: RolloutLine[]): {
         }
       } else if (p.type === "function_call") {
         const call = p as unknown as ResponseItemFunctionCall;
-        const s = ensureStep(ts);
-        const tc: ToolCall = {
-          callId: call.call_id,
-          name: call.name,
-          args: parseArgs(call.arguments),
-          startTime: ts,
-        };
-        s.toolCalls.push(tc);
-        toolCallsById.set(tc.callId, tc);
+        const parsedArgs = parseArgs(call.arguments);
+        const existing = toolCallsById.get(call.call_id);
+        if (existing) {
+          if (existing.args == null && parsedArgs !== undefined) existing.args = parsedArgs;
+          if (!existing.mcp && call.name) existing.name = call.name;
+          existing.startTime = Math.min(existing.startTime, ts);
+        } else {
+          const s = ensureStep(ts);
+          const tc: ToolCall = {
+            callId: call.call_id,
+            name: call.name,
+            args: parsedArgs,
+            startTime: ts,
+          };
+          s.toolCalls.push(tc);
+          toolCallsById.set(tc.callId, tc);
+        }
       } else if (p.type === "custom_tool_call") {
         const call = p as unknown as ResponseItemCustomToolCall;
         const s = ensureStep(ts);

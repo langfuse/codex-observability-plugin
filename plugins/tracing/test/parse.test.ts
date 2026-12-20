@@ -814,6 +814,123 @@ describe("parseSession", () => {
       endTime: Date.parse("2026-06-03T12:00:03.950Z"),
     });
   });
+
+  it("preserves prior arguments/result when MCP lifecycle items carry null and merges reverse order", () => {
+    const input = { organization_id: "demo" };
+    const result = { ok: true };
+    const lines: RolloutLine[] = [
+      { timestamp: "2026-06-03T12:00:00.000Z", type: "session_meta", payload: { id: "s" } },
+      {
+        timestamp: "2026-06-03T12:00:01.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "t" },
+      },
+      // Direct call first, then lifecycle items with null arguments/result
+      {
+        timestamp: "2026-06-03T12:00:02.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "mcp__codex_app__list_projects",
+          call_id: "null-merge-1",
+          arguments: JSON.stringify(input),
+        },
+      },
+      {
+        timestamp: "2026-06-03T12:00:02.100Z",
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "null-merge-1",
+          output: JSON.stringify(result),
+        },
+      },
+      {
+        timestamp: "2026-06-03T12:00:02.200Z",
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          item: {
+            type: "McpToolCall",
+            id: "null-merge-1",
+            server: "codex_app",
+            tool: "list_projects",
+            status: "completed",
+            arguments: null,
+            result: null,
+          },
+        },
+      },
+      // Lifecycle item first, then matching function_call
+      {
+        timestamp: "2026-06-03T12:00:03.000Z",
+        type: "event_msg",
+        payload: {
+          type: "item_started",
+          item: {
+            type: "McpToolCall",
+            id: "reverse-1",
+            server: "codex_app",
+            tool: "list_projects",
+            status: "inProgress",
+            arguments: null,
+          },
+        },
+      },
+      {
+        timestamp: "2026-06-03T12:00:03.100Z",
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "mcp__codex_app__list_projects",
+          call_id: "reverse-1",
+          arguments: JSON.stringify(input),
+        },
+      },
+      {
+        timestamp: "2026-06-03T12:00:03.500Z",
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          item: {
+            type: "McpToolCall",
+            id: "reverse-1",
+            server: "codex_app",
+            tool: "list_projects",
+            status: "completed",
+            arguments: null,
+            result,
+          },
+        },
+      },
+      {
+        timestamp: "2026-06-03T12:00:04.000Z",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "t" },
+      },
+    ];
+
+    const { turns } = parseSession(lines);
+    const tools = turns[0].steps.flatMap((step) => step.toolCalls);
+    expect(tools).toHaveLength(2);
+
+    const nullMerged = tools.find((tool) => tool.callId === "null-merge-1");
+    expect(nullMerged).toMatchObject({
+      args: input,
+      output: JSON.stringify(result),
+      mcp: { server: "codex_app", tool: "list_projects" },
+    });
+
+    const reverseMerged = tools.find((tool) => tool.callId === "reverse-1");
+    expect(reverseMerged).toMatchObject({
+      name: "list_projects",
+      args: input,
+      output: result,
+      mcp: { server: "codex_app", tool: "list_projects" },
+      startTime: Date.parse("2026-06-03T12:00:03.000Z"),
+      endTime: Date.parse("2026-06-03T12:00:03.500Z"),
+    });
+  });
 });
 
 describe("user prompt extraction", () => {
